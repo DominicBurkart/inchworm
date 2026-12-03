@@ -288,7 +288,7 @@ impl<R: Runner> GhCli<R> {
     }
 }
 
-const OPEN_PR_LIMIT: usize = 200;
+const ISSUE_BRANCH_LIMIT: usize = 50;
 
 impl<R: Runner> GitHub for GhCli<R> {
     fn open_issues_with_label(&self, repo: &str, label: &str) -> Result<Vec<Issue>, GitHubError> {
@@ -364,22 +364,29 @@ impl<R: Runner> GitHub for GhCli<R> {
         repo: &str,
         issue: u64,
     ) -> Result<Vec<(String, PullRequest)>, GitHubError> {
-        #[rustfmt::skip]
-        let args = ["pr", "list", "-R", repo, "--state", "open", "--limit", &OPEN_PR_LIMIT.to_string(), "--json", "number,headRefName,headRefOid,isDraft,state,url,baseRefName,isCrossRepository"];
-        let prs: Vec<WirePr> = self.json(&args)?;
-        if prs.len() >= OPEN_PR_LIMIT {
+        let endpoint = format!("repos/{repo}/git/matching-refs/heads/inchworm/{issue}-a");
+        let listing = self.run(&["api", "--paginate", &endpoint, "--jq", ".[].ref"])?;
+        let branches: Vec<&str> = listing
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("refs/heads/"))
+            .filter(|branch| is_issue_branch(branch, issue))
+            .collect();
+        if branches.len() > ISSUE_BRANCH_LIMIT {
             return Err(GitHubError::Command {
-                command: format!("gh pr list -R {repo}"),
+                command: format!("gh api {endpoint}"),
                 detail: format!(
-                    "{OPEN_PR_LIMIT} open pull requests or more: cannot tell whether one is already open for #{issue}"
+                    "{} branches of #{issue} exist (more than {ISSUE_BRANCH_LIMIT}): cannot tell whether one has an open pull request",
+                    branches.len()
                 ),
             });
         }
-        Ok(prs
-            .into_iter()
-            .filter(|pr| is_issue_branch(&pr.head_ref_name, issue))
-            .map(|pr| {
-                (
+        let mut found = Vec::new();
+        for branch in branches {
+            #[rustfmt::skip]
+            let args = ["pr", "list", "-R", repo, "--head", branch, "--state", "open", "--limit", "100", "--json", "number,headRefName,headRefOid,isDraft,state,url,baseRefName,isCrossRepository"];
+            let prs: Vec<WirePr> = self.json(&args)?;
+            for pr in prs.into_iter().filter(|pr| pr.head_ref_name == branch) {
+                found.push((
                     pr.head_ref_name,
                     PullRequest {
                         number: pr.number,
@@ -390,9 +397,10 @@ impl<R: Runner> GitHub for GhCli<R> {
                         base_ref: pr.base_ref_name,
                         is_cross_repository: pr.is_cross_repository,
                     },
-                )
-            })
-            .collect())
+                ));
+            }
+        }
+        Ok(found)
     }
 
     fn pr_files(&self, repo: &str, number: u64) -> Result<Vec<String>, GitHubError> {
@@ -1117,43 +1125,93 @@ mod tests {
         assert!(gh.issue("o/r", 7).unwrap().open);
     }
 
+    const PR_FIELDS: &str =
+        "number,headRefName,headRefOid,isDraft,state,url,baseRefName,isCrossRepository";
+
+    fn pr_json(number: u64, branch: &str, sha: &str, draft: bool, cross: bool) -> String {
+        format!(
+            r#"{{"number":{number},"headRefName":"{branch}","headRefOid":"{sha}","isDraft":{draft},"state":"OPEN","url":"u{number}","baseRefName":"main","isCrossRepository":{cross}}}"#
+        )
+    }
+
     #[test]
-    fn gh_lists_open_prs_for_an_issue_by_branch_name_only() {
-        let prs = r#"[
-            {"number":1,"headRefName":"inchworm/5-a1","headRefOid":"a","isDraft":true,"state":"OPEN","url":"u1","baseRefName":"main","isCrossRepository":false},
-            {"number":2,"headRefName":"inchworm/50-a1","headRefOid":"b","isDraft":true,"state":"OPEN","url":"u2","baseRefName":"main","isCrossRepository":false},
-            {"number":3,"headRefName":"inchworm/5-a2","headRefOid":"c","isDraft":false,"state":"OPEN","url":"u3","baseRefName":"main","isCrossRepository":false},
-            {"number":4,"headRefName":"main","headRefOid":"d","isDraft":false,"state":"OPEN","url":"u4","baseRefName":"main","isCrossRepository":false},
-            {"number":5,"headRefOid":"e","isDraft":false,"state":"OPEN","url":"u5","baseRefName":"main","isCrossRepository":false}
-        ]"#;
-        let gh = GhCli::with_runner(ScriptedRunner::new(vec![ScriptedRunner::ok(prs)]));
+    fn gh_lists_open_prs_for_an_issue_from_its_branches_only() {
+        let refs = "refs/heads/inchworm/5-a1\nrefs/heads/inchworm/5-a2\nrefs/heads/inchworm/5-aardvark\nrefs/heads/inchworm/5-a3x\n";
+        let first = format!("[{}]", pr_json(1, "inchworm/5-a1", "a", true, false));
+        let second = format!(
+            "[{},{}]",
+            pr_json(3, "inchworm/5-a2", "c", false, false),
+            pr_json(7, "inchworm/5-a2", "f", true, true)
+        );
+        let gh = GhCli::with_runner(ScriptedRunner::new(vec![
+            ScriptedRunner::ok(refs),
+            ScriptedRunner::ok(&first),
+            ScriptedRunner::ok(&second),
+        ]));
         let found = gh.open_prs_for_issue("o/r", 5).unwrap();
         assert_eq!(
             found.iter().map(|(_, p)| p.number).collect::<Vec<_>>(),
-            [1, 3]
+            [1, 3, 7]
         );
         assert_eq!(found[0].0, "inchworm/5-a1");
         assert_eq!(found[1].0, "inchworm/5-a2");
         assert!(!found[1].1.is_draft);
+        assert!(found[2].1.is_cross_repository);
         assert_eq!(
             gh.runner.calls(),
             [
-                "gh pr list -R o/r --state open --limit 200 --json number,headRefName,headRefOid,isDraft,state,url,baseRefName,isCrossRepository"
+                "gh api --paginate repos/o/r/git/matching-refs/heads/inchworm/5-a --jq .[].ref"
+                    .to_string(),
+                format!(
+                    "gh pr list -R o/r --head inchworm/5-a1 --state open --limit 100 --json {PR_FIELDS}"
+                ),
+                format!(
+                    "gh pr list -R o/r --head inchworm/5-a2 --state open --limit 100 --json {PR_FIELDS}"
+                ),
             ]
         );
     }
 
     #[test]
-    fn too_many_open_prs_to_check_is_an_error_not_a_silent_miss() {
-        let many: Vec<String> = (0..200)
-            .map(|n| format!(r#"{{"number":{n},"headRefName":"x{n}","headRefOid":"a","isDraft":true,"state":"OPEN","url":"u","baseRefName":"main","isCrossRepository":false}}"#))
+    fn a_pull_request_that_is_not_from_the_asked_branch_is_dropped() {
+        let refs = "refs/heads/inchworm/5-a1\n";
+        let other = format!("[{}]", pr_json(9, "inchworm/5-a1-other", "z", true, false));
+        let gh = GhCli::with_runner(ScriptedRunner::new(vec![
+            ScriptedRunner::ok(refs),
+            ScriptedRunner::ok(&other),
+        ]));
+        assert!(gh.open_prs_for_issue("o/r", 5).unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_issue_without_branches_costs_one_call_and_has_no_open_prs() {
+        let gh = GhCli::with_runner(ScriptedRunner::new(vec![ScriptedRunner::ok("")]));
+        assert!(gh.open_prs_for_issue("o/r", 5).unwrap().is_empty());
+        assert_eq!(gh.runner.calls().len(), 1);
+    }
+
+    #[test]
+    fn too_many_branches_for_one_issue_is_an_error_not_a_silent_miss() {
+        let refs: String = (1..=51)
+            .map(|n| format!("refs/heads/inchworm/5-a{n}\n"))
             .collect();
-        let gh = GhCli::with_runner(ScriptedRunner::new(vec![ScriptedRunner::ok(&format!(
-            "[{}]",
-            many.join(",")
-        ))]));
+        let gh = GhCli::with_runner(ScriptedRunner::new(vec![ScriptedRunner::ok(&refs)]));
         let err = gh.open_prs_for_issue("o/r", 5).unwrap_err();
-        assert!(err.to_string().contains("200 open pull requests"), "{err}");
+        assert!(err.to_string().contains("51 branches"), "{err}");
+        assert_eq!(gh.runner.calls().len(), 1);
+    }
+
+    #[test]
+    fn a_failed_branch_lookup_is_an_error_not_an_empty_answer() {
+        let gh = GhCli::with_runner(ScriptedRunner::new(vec![ScriptedRunner::fail(
+            "HTTP 502\n",
+        )]));
+        assert!(gh.open_prs_for_issue("o/r", 5).is_err());
+        let gh = GhCli::with_runner(ScriptedRunner::new(vec![
+            ScriptedRunner::ok("refs/heads/inchworm/5-a1\n"),
+            ScriptedRunner::fail("HTTP 502\n"),
+        ]));
+        assert!(gh.open_prs_for_issue("o/r", 5).is_err());
     }
 
     #[test]
