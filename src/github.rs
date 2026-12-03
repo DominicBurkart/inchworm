@@ -180,11 +180,13 @@ struct WireIssue {
     body: Option<String>,
     #[serde(default)]
     labels: Vec<WireLabel>,
-    url: String,
+    html_url: String,
     #[serde(default)]
     state: String,
-    #[serde(default, rename = "authorAssociation")]
-    author_association: String,
+    #[serde(default)]
+    author_association: Option<String>,
+    #[serde(default)]
+    pull_request: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -209,9 +211,9 @@ impl From<WireIssue> for Issue {
             title: wire.title,
             body: wire.body.unwrap_or_default(),
             labels: wire.labels.into_iter().map(|l| l.name).collect(),
-            url: wire.url,
+            url: wire.html_url,
             open: wire.state.eq_ignore_ascii_case("OPEN"),
-            author_association: wire.author_association,
+            author_association: wire.author_association.unwrap_or_default(),
         }
     }
 }
@@ -290,17 +292,24 @@ const OPEN_PR_LIMIT: usize = 200;
 
 impl<R: Runner> GitHub for GhCli<R> {
     fn open_issues_with_label(&self, repo: &str, label: &str) -> Result<Vec<Issue>, GitHubError> {
+        let endpoint = format!("repos/{repo}/issues");
+        let labels = format!("labels={label}");
         #[rustfmt::skip]
-        let args = ["issue", "list", "-R", repo, "--label", label, "--state", "open", "--limit", "100", "--json", "number,title,body,labels,url,state,authorAssociation"];
+        let args = ["api", "-X", "GET", &endpoint, "-f", &labels, "-f", "state=open", "-f", "per_page=100"];
         let issues: Vec<WireIssue> = self.json(&args)?;
-        Ok(issues.into_iter().map(Issue::from).collect())
+        Ok(issues
+            .into_iter()
+            .filter(|wire| wire.pull_request.is_none())
+            .map(Issue::from)
+            .collect())
     }
 
     fn issue(&self, repo: &str, number: u64) -> Result<Issue, GitHubError> {
-        let number = number.to_string();
-        #[rustfmt::skip]
-        let args = ["issue", "view", &number, "-R", repo, "--json", "number,title,body,labels,url,state,authorAssociation"];
-        let issue: WireIssue = self.json(&args)?;
+        let endpoint = format!("repos/{repo}/issues/{number}");
+        let issue: WireIssue = self.json(&["api", &endpoint])?;
+        if issue.pull_request.is_some() {
+            return Err(GitHubError::NotFound(format!("issue {repo}#{number}")));
+        }
         Ok(issue.into())
     }
 
@@ -1023,7 +1032,7 @@ mod tests {
         assert!(!GitHubError::NotFound("Upgrade to GitHub Pro 403".to_string()).is_plan_limit());
     }
 
-    const ISSUE_JSON: &str = r#"{"number":7,"title":"T","body":null,"labels":[{"name":"inchworm"},{"name":"bug"}],"url":"https://github.com/o/r/issues/7","state":"OPEN","authorAssociation":"OWNER"}"#;
+    const ISSUE_JSON: &str = r#"{"number":7,"title":"T","body":null,"labels":[{"name":"inchworm"},{"name":"bug"}],"html_url":"https://github.com/o/r/issues/7","state":"open","author_association":"OWNER"}"#;
 
     fn issue(number: u64, labels: &[&str]) -> Issue {
         Issue {
@@ -1046,12 +1055,40 @@ mod tests {
         assert_eq!(issues[0].number, 7);
         assert_eq!(issues[0].body, "");
         assert_eq!(issues[0].labels, ["inchworm", "bug"]);
+        assert_eq!(issues[0].url, "https://github.com/o/r/issues/7");
+        assert!(issues[0].open);
+        assert_eq!(issues[0].author_association, "OWNER");
         assert_eq!(
             gh.runner.calls(),
-            [
-                "gh issue list -R o/r --label inchworm --state open --limit 100 --json number,title,body,labels,url,state,authorAssociation"
-            ]
+            ["gh api -X GET repos/o/r/issues -f labels=inchworm -f state=open -f per_page=100"]
         );
+    }
+
+    #[test]
+    fn pull_requests_in_the_issue_listing_are_never_returned_as_issues() {
+        let pr = r#"{"number":8,"title":"P","labels":[{"name":"inchworm"}],"html_url":"https://github.com/o/r/pull/8","state":"open","author_association":"OWNER","pull_request":{"url":"u"}}"#;
+        let runner = ScriptedRunner::new(vec![ScriptedRunner::ok(&format!("[{pr},{ISSUE_JSON}]"))]);
+        let gh = GhCli::with_runner(runner);
+        let issues = gh.open_issues_with_label("o/r", "inchworm").unwrap();
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].number, 7);
+    }
+
+    #[test]
+    fn a_pull_request_number_is_not_an_issue() {
+        let pr = r#"{"number":8,"title":"P","labels":[],"html_url":"u","state":"open","author_association":"OWNER","pull_request":{"url":"u"}}"#;
+        let gh = GhCli::with_runner(ScriptedRunner::new(vec![ScriptedRunner::ok(pr)]));
+        assert!(matches!(
+            gh.issue("o/r", 8),
+            Err(GitHubError::NotFound(what)) if what.contains("o/r#8")
+        ));
+    }
+
+    #[test]
+    fn a_null_association_is_untrusted() {
+        let null = r#"{"number":7,"title":"T","labels":[],"html_url":"u","state":"open","author_association":null}"#;
+        let gh = GhCli::with_runner(ScriptedRunner::new(vec![ScriptedRunner::ok(null)]));
+        assert_eq!(gh.issue("o/r", 7).unwrap().author_association, "");
     }
 
     #[test]
@@ -1061,23 +1098,21 @@ mod tests {
         assert_eq!(issue.title, "T");
         assert!(issue.open);
         assert_eq!(issue.author_association, "OWNER");
-        assert_eq!(
-            gh.runner.calls(),
-            ["gh issue view 7 -R o/r --json number,title,body,labels,url,state,authorAssociation"]
-        );
+        assert_eq!(issue.url, "https://github.com/o/r/issues/7");
+        assert_eq!(gh.runner.calls(), ["gh api repos/o/r/issues/7"]);
     }
 
     #[test]
     fn an_issue_missing_state_or_association_is_treated_as_closed_and_untrusted() {
-        let bare = r#"{"number":7,"title":"T","labels":[],"url":"u"}"#;
+        let bare = r#"{"number":7,"title":"T","labels":[],"html_url":"u"}"#;
         let gh = GhCli::with_runner(ScriptedRunner::new(vec![ScriptedRunner::ok(bare)]));
         let issue = gh.issue("o/r", 7).unwrap();
         assert!(!issue.open);
         assert_eq!(issue.author_association, "");
-        let closed = r#"{"number":7,"title":"T","labels":[],"url":"u","state":"CLOSED","authorAssociation":"OWNER"}"#;
+        let closed = r#"{"number":7,"title":"T","labels":[],"html_url":"u","state":"closed","author_association":"OWNER"}"#;
         let gh = GhCli::with_runner(ScriptedRunner::new(vec![ScriptedRunner::ok(closed)]));
         assert!(!gh.issue("o/r", 7).unwrap().open);
-        let lower = r#"{"number":7,"title":"T","labels":[],"url":"u","state":"open"}"#;
+        let lower = r#"{"number":7,"title":"T","labels":[],"html_url":"u","state":"open"}"#;
         let gh = GhCli::with_runner(ScriptedRunner::new(vec![ScriptedRunner::ok(lower)]));
         assert!(gh.issue("o/r", 7).unwrap().open);
     }
@@ -1552,7 +1587,7 @@ mod tests {
             matches!(&err, GitHubError::Command { detail, .. } if detail == "HTTP 404"),
             "{err:?}"
         );
-        assert!(err.to_string().contains("gh issue view 1"));
+        assert!(err.to_string().contains("gh api repos/o/r/issues/1"));
         assert!(matches!(
             gh.labels("o/r").unwrap_err(),
             GitHubError::Command { .. }
