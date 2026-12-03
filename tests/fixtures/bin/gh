@@ -16,6 +16,7 @@ case "$1 $2" in
  pub fn f() {}'; echo ;;
   "api --paginate") case "$3" in
     */check-runs) cfg checks ''; echo ;;
+    */matching-refs/*) cfg refs ''; echo ;;
     *) cfg files 'F src/lib.rs'; echo ;;
   esac ;;
   "api repos/"*) case "$2" in
