@@ -1,8 +1,10 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use crate::branch::create_attempt_branch;
 use crate::classify::{classify_outcome, raw_error};
 use crate::config::Flow;
+use crate::exec::SystemRunner;
 use crate::judges::NannaReport;
 use crate::model::FailureClass;
 use crate::nanna_client::{AssignRequest, ClientError, NannaClient, TaskDone, TaskOutcome};
@@ -21,9 +23,26 @@ pub trait Dispatcher {
     fn is_usable(&self) -> bool {
         true
     }
+
+    fn prepare_branch(
+        &mut self,
+        _repo: &Path,
+        _base: &str,
+        _branch: &str,
+    ) -> Result<(), ClientError> {
+        Ok(())
+    }
 }
 
 impl Dispatcher for NannaClient {
+    fn prepare_branch(&mut self, repo: &Path, base: &str, branch: &str) -> Result<(), ClientError> {
+        if !self.prepares_branches() {
+            return Ok(());
+        }
+        create_attempt_branch(&SystemRunner, repo, base, branch)
+            .map_err(|err| ClientError::Io(std::io::Error::other(err.to_string())))
+    }
+
     fn dispatch(
         &mut self,
         request: &AssignRequest,
@@ -349,6 +368,16 @@ pub fn run_flow(
     let mut forwarded_patch: Option<String> = None;
     let mut last: Option<TaskDone> = None;
 
+    if let Err(err) = dispatcher.prepare_branch(input.repo_path, &flow.base, input.branch) {
+        let first = flow.step.first().map_or("", |s| s.name.as_str());
+        return failed(
+            records,
+            first,
+            FailureClass::OrchestratorLost,
+            format!("could not prepare branch {}: {err}", input.branch),
+        );
+    }
+
     for (index, step) in flow.step.iter().enumerate() {
         let remaining = budget.saturating_sub(started.elapsed());
         if remaining.is_zero() {
@@ -364,7 +393,7 @@ pub fn run_flow(
             description: describe_step(flow, index, input, previous),
             repo_path: input.repo_path.to_path_buf(),
             identity: step.identity.clone(),
-            branch: flow.base.clone(),
+            branch: input.branch.to_string(),
         };
         let outcome = match dispatcher.dispatch(&request, remaining) {
             Ok(outcome) => outcome,
@@ -543,7 +572,7 @@ mod tests {
         assert_eq!(assigned.len(), 2);
         assert_eq!(assigned[0]["identity"], "rust-implementer");
         assert_eq!(assigned[1]["identity"], "pr-shepherd");
-        assert_eq!(assigned[0]["branch"], "develop");
+        assert_eq!(assigned[0]["branch"], "inchworm/12-a2");
         assert_eq!(assigned[0]["repo_path"], "/repo");
         let first_text = assigned[0]["description"].as_str().unwrap();
         assert!(first_text.contains("Issue #12: Fix the thing"));
@@ -897,6 +926,75 @@ mod tests {
         fn dispatch(&mut self, _: &AssignRequest, _: Duration) -> Result<TaskOutcome, ClientError> {
             self.0.pop_front().unwrap()
         }
+    }
+
+    struct BranchFails {
+        dispatched: bool,
+        prepared: Vec<(String, String)>,
+    }
+
+    impl Dispatcher for BranchFails {
+        fn dispatch(&mut self, _: &AssignRequest, _: Duration) -> Result<TaskOutcome, ClientError> {
+            self.dispatched = true;
+            Err(ClientError::Eof)
+        }
+
+        fn prepare_branch(
+            &mut self,
+            _: &Path,
+            base: &str,
+            branch: &str,
+        ) -> Result<(), ClientError> {
+            self.prepared.push((base.to_string(), branch.to_string()));
+            Err(ClientError::Protocol("no such base".into()))
+        }
+    }
+
+    #[test]
+    fn a_branch_that_cannot_be_prepared_stops_the_attempt_before_any_step() {
+        let mut d = BranchFails {
+            dispatched: false,
+            prepared: Vec::new(),
+        };
+        let outcome = run_flow(&two_steps(), &input(None), &mut d);
+        let FlowOutcome::Failed {
+            class,
+            raw_error: raw,
+            ..
+        } = outcome
+        else {
+            panic!("expected failure, got {outcome:?}");
+        };
+        assert_eq!(class, FailureClass::OrchestratorLost);
+        assert!(
+            raw.contains("could not prepare branch inchworm/12-a2"),
+            "{raw}"
+        );
+        assert!(raw.contains("no such base"), "{raw}");
+        assert!(!d.dispatched);
+        assert_eq!(
+            d.prepared,
+            [("develop".to_string(), "inchworm/12-a2".to_string())]
+        );
+    }
+
+    #[test]
+    fn a_client_without_branch_preparation_leaves_git_alone() {
+        let mut client = NannaClient::new(std::io::BufReader::new(&b""[..]), std::io::sink());
+        assert!(!client.prepares_branches());
+        client
+            .prepare_branch(Path::new("/nonexistent"), "main", "inchworm/1-a1")
+            .unwrap();
+    }
+
+    #[test]
+    fn a_client_with_branch_preparation_reports_git_failures() {
+        let mut client = NannaClient::new(std::io::BufReader::new(&b""[..]), std::io::sink())
+            .with_branch_preparation();
+        let err = client
+            .prepare_branch(Path::new("/nonexistent"), "main", "inchworm/1-a1")
+            .unwrap_err();
+        assert!(matches!(err, ClientError::Io(_)), "{err}");
     }
 
     #[test]

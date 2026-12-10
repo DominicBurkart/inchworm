@@ -13,8 +13,32 @@ fn write(root: &Path, relative: &str, text: &str) {
     std::fs::write(path, text).unwrap();
 }
 
+fn git_in(dir: &Path, args: &[&str]) {
+    let out = std::process::Command::new("git")
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+        ])
+        .args(args)
+        .current_dir(dir)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_PREFIX")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 fn good_repo(root: &Path) {
-    std::fs::create_dir_all(root.join(".git")).unwrap();
     write(
         root,
         "inchworm.toml",
@@ -26,6 +50,17 @@ fn good_repo(root: &Path) {
         "extra = [\"inchworm.toml\", \".inchworm/**\"]\n",
     );
     write(root, ".nanna/prompt.md", "prompt");
+    let origin = root.with_file_name(format!(
+        "{}-origin.git",
+        root.file_name().unwrap().to_string_lossy()
+    ));
+    std::fs::create_dir_all(&origin).unwrap();
+    git_in(&origin, &["init", "-q", "--bare", "-b", "main"]);
+    git_in(root, &["init", "-q", "-b", "main"]);
+    git_in(root, &["add", "."]);
+    git_in(root, &["commit", "-q", "-m", "base"]);
+    git_in(root, &["remote", "add", "origin", origin.to_str().unwrap()]);
+    git_in(root, &["push", "-q", "origin", "main"]);
 }
 
 fn config(dir: &Path, repo: &Path) -> std::path::PathBuf {

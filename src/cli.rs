@@ -502,7 +502,8 @@ fn run_command(
         spawn_options = spawn_options.with_home(home);
     }
     let mut client = NannaClient::spawn(&spawn_options)
-        .with_context(|| format!("cannot start `{} mcp-serve`", config.nanna_bin.display()))?;
+        .with_context(|| format!("cannot start `{} mcp-serve`", config.nanna_bin.display()))?
+        .with_branch_preparation();
     client.set_interrupt(install_interrupt()?);
     client.initialize()?;
 
@@ -556,6 +557,42 @@ mod tests {
         toml::Value::String(path.to_string_lossy().into_owned()).to_string()
     }
 
+    fn git_in(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_PREFIX")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn init_git_with_origin(root: &Path, repo: &Path) {
+        let origin = root.join("origin.git");
+        std::fs::create_dir_all(&origin).unwrap();
+        git_in(&origin, &["init", "-q", "--bare", "-b", "main"]);
+        git_in(repo, &["init", "-q", "-b", "main"]);
+        git_in(repo, &["add", "."]);
+        git_in(repo, &["commit", "-q", "-m", "base"]);
+        git_in(repo, &["remote", "add", "origin", origin.to_str().unwrap()]);
+        git_in(repo, &["push", "-q", "origin", "main"]);
+    }
+
     struct Setup {
         dir: tempfile::TempDir,
         config: PathBuf,
@@ -565,7 +602,6 @@ mod tests {
     fn setup() -> Setup {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("repo");
-        std::fs::create_dir_all(repo.join(".git")).unwrap();
         std::fs::create_dir_all(repo.join(".inchworm")).unwrap();
         std::fs::create_dir_all(repo.join(".nanna")).unwrap();
         std::fs::write(
@@ -579,6 +615,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(repo.join(".nanna/prompt.md"), "prompt").unwrap();
+        init_git_with_origin(dir.path(), &repo);
         let bin = dir.path().join("nanna");
         std::fs::write(&bin, "#!/bin/sh\n").unwrap();
         #[cfg(unix)]
