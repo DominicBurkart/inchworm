@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::branch::create_attempt_branch;
+use crate::branch::{BranchState, create_attempt_branch, read_branch_state};
 use crate::classify::{classify_outcome, raw_error};
 use crate::config::Flow;
 use crate::exec::SystemRunner;
@@ -32,15 +32,41 @@ pub trait Dispatcher {
     ) -> Result<(), ClientError> {
         Ok(())
     }
+
+    fn branch_state(
+        &mut self,
+        _repo: &Path,
+        _base: &str,
+        _branch: &str,
+    ) -> Result<Option<BranchState>, ClientError> {
+        Ok(None)
+    }
+}
+
+fn client_error(err: crate::branch::BranchError) -> ClientError {
+    ClientError::Io(std::io::Error::other(err.to_string()))
 }
 
 impl Dispatcher for NannaClient {
+    fn branch_state(
+        &mut self,
+        repo: &Path,
+        base: &str,
+        branch: &str,
+    ) -> Result<Option<BranchState>, ClientError> {
+        if !self.prepares_branches() {
+            return Ok(None);
+        }
+        read_branch_state(&SystemRunner, repo, base, branch)
+            .map(Some)
+            .map_err(client_error)
+    }
+
     fn prepare_branch(&mut self, repo: &Path, base: &str, branch: &str) -> Result<(), ClientError> {
         if !self.prepares_branches() {
             return Ok(());
         }
-        create_attempt_branch(&SystemRunner, repo, base, branch)
-            .map_err(|err| ClientError::Io(std::io::Error::other(err.to_string())))
+        create_attempt_branch(&SystemRunner, repo, base, branch).map_err(client_error)
     }
 
     fn dispatch(
@@ -378,6 +404,19 @@ pub fn run_flow(
         );
     }
 
+    let mut head = match dispatcher.branch_state(input.repo_path, &flow.base, input.branch) {
+        Ok(state) => state.map(|s| s.head),
+        Err(err) => {
+            let first = flow.step.first().map_or("", |s| s.name.as_str());
+            return failed(
+                records,
+                first,
+                FailureClass::OrchestratorLost,
+                format!("could not read branch {}: {err}", input.branch),
+            );
+        }
+    };
+
     for (index, step) in flow.step.iter().enumerate() {
         let remaining = budget.saturating_sub(started.elapsed());
         if remaining.is_zero() {
@@ -413,8 +452,32 @@ pub fn run_flow(
                 return failed(records, &step.name, class, raw_error(&other));
             }
         };
+        let state = match dispatcher.branch_state(input.repo_path, &flow.base, input.branch) {
+            Ok(state) => state,
+            Err(err) => {
+                return failed(
+                    records,
+                    &step.name,
+                    FailureClass::OrchestratorLost,
+                    format!("could not read branch {}: {err}", input.branch),
+                );
+            }
+        };
+        let mut files_modified = done.files_modified.clone();
+        let mut committed = false;
+        if let Some(state) = state
+            && head.as_ref() != Some(&state.head)
+        {
+            committed = true;
+            head = Some(state.head);
+            for file in state.files {
+                if !files_modified.contains(&file) {
+                    files_modified.push(file);
+                }
+            }
+        }
         let violations = protected_paths_in(
-            &done.files_modified,
+            &files_modified,
             &[done.changes_patch.as_deref(), done.format_patch.as_deref()],
         );
         if !violations.is_empty() {
@@ -429,7 +492,7 @@ pub fn run_flow(
             );
         }
         let is_final = index + 1 == flow.step.len();
-        if (!is_final || flow.step.len() == 1) && !done.has_changes() {
+        if (!is_final || flow.step.len() == 1) && !done.has_changes() && !committed {
             return failed(
                 records,
                 &step.name,
@@ -441,7 +504,7 @@ pub fn run_flow(
             name: step.name.clone(),
             identity: step.identity.clone(),
             summary: done.result_summary.clone(),
-            files_modified: done.files_modified.clone(),
+            files_modified,
             denial_count: done.denial_count as u64,
             qa_ok: done.qa_ok(),
         });
@@ -995,6 +1058,126 @@ mod tests {
             .prepare_branch(Path::new("/nonexistent"), "main", "inchworm/1-a1")
             .unwrap_err();
         assert!(matches!(err, ClientError::Io(_)), "{err}");
+    }
+
+    struct Committing {
+        states: VecDeque<Result<(&'static str, Vec<&'static str>), ClientError>>,
+        outcomes: VecDeque<TaskOutcome>,
+    }
+
+    impl Dispatcher for Committing {
+        fn dispatch(&mut self, _: &AssignRequest, _: Duration) -> Result<TaskOutcome, ClientError> {
+            Ok(self.outcomes.pop_front().unwrap())
+        }
+
+        fn branch_state(
+            &mut self,
+            _: &Path,
+            _: &str,
+            _: &str,
+        ) -> Result<Option<BranchState>, ClientError> {
+            self.states.pop_front().unwrap().map(|(head, files)| {
+                Some(BranchState {
+                    head: head.to_string(),
+                    files: files.into_iter().map(String::from).collect(),
+                })
+            })
+        }
+    }
+
+    fn empty_outcomes(count: usize) -> VecDeque<TaskOutcome> {
+        let (mut client, _fake) = connect((0..count).map(|_| Scenario::success_empty()).collect());
+        client.initialize().unwrap();
+        (0..count)
+            .map(|_| {
+                let request = AssignRequest {
+                    description: "d".into(),
+                    repo_path: "/repo".into(),
+                    identity: "i".into(),
+                    branch: "b".into(),
+                };
+                client.dispatch(&request, Duration::from_secs(5)).unwrap()
+            })
+            .collect()
+    }
+
+    fn sole() -> Flow {
+        flow(&[("publish", "implement-publish")])
+    }
+
+    #[test]
+    fn a_step_that_commits_its_work_has_changes() {
+        let mut d = Committing {
+            states: VecDeque::from([Ok(("base", vec![])), Ok(("new", vec!["src/x.rs"]))]),
+            outcomes: empty_outcomes(1),
+        };
+        let outcome = run_flow(&sole(), &input(None), &mut d);
+        let FlowOutcome::Completed { steps, .. } = outcome else {
+            panic!("expected completion, got {outcome:?}");
+        };
+        assert_eq!(steps[0].files_modified, ["src/x.rs"]);
+    }
+
+    #[test]
+    fn a_committed_protected_file_fails_the_attempt() {
+        let mut d = Committing {
+            states: VecDeque::from([Ok(("base", vec![])), Ok(("new", vec!["inchworm.toml"]))]),
+            outcomes: empty_outcomes(1),
+        };
+        let outcome = run_flow(&sole(), &input(None), &mut d);
+        assert!(
+            matches!(
+                outcome,
+                FlowOutcome::Failed {
+                    class: FailureClass::ProtectedPathViolation,
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn an_earlier_commit_does_not_cover_for_a_later_empty_step() {
+        let mut d = Committing {
+            states: VecDeque::from([
+                Ok(("base", vec![])),
+                Ok(("new", vec!["src/x.rs"])),
+                Ok(("new", vec!["src/x.rs"])),
+            ]),
+            outcomes: empty_outcomes(2),
+        };
+        let three = flow(&[("a", "i"), ("b", "i"), ("c", "i")]);
+        let outcome = run_flow(&three, &input(None), &mut d);
+        assert!(
+            matches!(
+                outcome,
+                FlowOutcome::Failed { class: FailureClass::EmptyPatch, ref step, .. } if step == "b"
+            ),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_branch_means_the_orchestrator_lost_track() {
+        for states in [
+            VecDeque::from([Err(ClientError::Eof)]),
+            VecDeque::from([Ok(("base", vec![])), Err(ClientError::Eof)]),
+        ] {
+            let mut d = Committing {
+                states,
+                outcomes: empty_outcomes(1),
+            };
+            let outcome = run_flow(&sole(), &input(None), &mut d);
+            let FlowOutcome::Failed {
+                class, raw_error, ..
+            } = outcome
+            else {
+                panic!("expected failure, got {outcome:?}");
+            };
+            assert_eq!(class, FailureClass::OrchestratorLost);
+            assert!(raw_error.contains("could not read branch"), "{raw_error}");
+        }
     }
 
     #[test]

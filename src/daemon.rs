@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::Notify;
 
+use crate::branch::BranchState;
 use crate::clock::Clock;
 use crate::config::{GlobalConfig, PROJECT_FILE, ProjectConfig, RepoEntry, Trigger};
 use crate::flow::Dispatcher;
@@ -127,6 +128,21 @@ impl Dispatcher for Reconnecting {
             None => self.factory.make().map_err(ClientError::Protocol)?,
         };
         let result = dispatcher.prepare_branch(repo, base, branch);
+        self.inner = Some(dispatcher);
+        result
+    }
+
+    fn branch_state(
+        &mut self,
+        repo: &std::path::Path,
+        base: &str,
+        branch: &str,
+    ) -> Result<Option<BranchState>, ClientError> {
+        let mut dispatcher = match self.inner.take() {
+            Some(dispatcher) => dispatcher,
+            None => self.factory.make().map_err(ClientError::Protocol)?,
+        };
+        let result = dispatcher.branch_state(repo, base, branch);
         self.inner = Some(dispatcher);
         result
     }
@@ -1419,6 +1435,12 @@ required_checks = ["build"]
         dispatcher
             .prepare_branch(repo, "main", "inchworm/1-a2")
             .unwrap();
+        assert!(
+            dispatcher
+                .branch_state(repo, "main", "inchworm/1-a2")
+                .unwrap()
+                .is_none()
+        );
         assert!(dispatcher.inner.is_some());
         assert_eq!(
             *seen.lock().unwrap(),
@@ -1438,6 +1460,10 @@ required_checks = ["build"]
         };
         let err = dispatcher
             .prepare_branch(std::path::Path::new("/r"), "main", "inchworm/1-a1")
+            .unwrap_err();
+        assert!(err.to_string().contains("cannot start"));
+        let err = dispatcher
+            .branch_state(std::path::Path::new("/r"), "main", "inchworm/1-a1")
             .unwrap_err();
         assert!(err.to_string().contains("cannot start"));
     }
