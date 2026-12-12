@@ -4,7 +4,7 @@ A daemon and CLI for configuring fallible, repeated agentic processes on local m
 
 ## Status: partial, and not yet aligned with the project design
 
-Milestones 1 to 4 of the MVP: configuration, run state, the SQLite store, offline and online validation, dispatch of a flow to nanna, CI waiting on the exact head SHA, judges, the outcome policy, the polling daemon and the stats reports. It is functionally complete behind fakes: apart from the `#[ignore]` tests that need a real nanna, nothing in the test suite talks to a real nanna, GitHub or Ollama, so run `inchworm validate --online` and one foreground `inchworm run` on a throwaway issue before trusting the daemon. Offramps and auditors are configuration only: nothing runs an auditor or an offramp. Publishing a pull request is not supported by nanna yet, so a run only reaches `pr_open` when a pull request already exists on the attempt branch (see "How steps hand work to each other"). The first real foreground run (2026-12-03, a throwaway issue in marigold, nanna built from main `efe1a153`, `gemma4:e4b` on a CPU-only machine) read the issue, passed the author and open-pull-request checks, started nanna and was refused by nanna's own spawn audit (`spawn_refused`, "auditor model unavailable: no reply within 60s", nanna-coder#1241); it then labelled the issue `inchworm:failed`, commented the class and exited `1`. Nothing after nanna's spawn gate has been observed against a real nanna, so the statements about what nanna can publish below are read from its source, not observed.
+Milestones 1 to 4 of the MVP: configuration, run state, the SQLite store, offline and online validation, dispatch of a flow to nanna, CI waiting on the exact head SHA, judges, the outcome policy, the polling daemon and the stats reports. It is functionally complete behind fakes: apart from the `#[ignore]` tests that need a real nanna, nothing in the test suite talks to a real nanna, GitHub or Ollama, so run `inchworm validate --online` and one foreground `inchworm run` on a throwaway issue before trusting the daemon. Offramps and auditors are configuration only: nothing runs an auditor or an offramp. No real run has yet published a pull request (see "How steps hand work to each other"). The first real foreground run (2026-12-03, a throwaway issue in marigold, nanna built from main `efe1a153`, `gemma4:e4b` on a CPU-only machine) read the issue, passed the author and open-pull-request checks, started nanna and was refused by nanna's own spawn audit (`spawn_refused`, "auditor model unavailable: no reply within 60s", nanna-coder#1241); it then labelled the issue `inchworm:failed`, commented the class and exited `1`. Later runs on 2026-12-10 and 2026-12-12 (nanna built from `lumo/landing` with `NANNA_AUDIT_TIMEOUT_SECS=900`) got past the spawn audit, edited the file and, on the attempt branch, committed; push and pull request are still unobserved.
 
 It was written from a planning conversation, not from the project's design. The design is issue [#1](https://github.com/DominicBurkart/inchworm/issues/1) and `DESIGN.md`, which is now on `main`. Where the two differ, the design wins. The differences are tracked in issue [#6](https://github.com/DominicBurkart/inchworm/issues/6):
 
@@ -290,11 +290,10 @@ Do this before you enable the daemon, in this order.
    ```
 
 Expect a draft pull request on the branch `inchworm/<issue>-a<attempt>`, a
-comment on the issue and the label `inchworm:done`. Publishing a pull request
-is not supported by nanna yet (see "Status" and "How steps hand work to each
-other"), so today a run reaches `pr_open` only when a pull request already
-exists on that branch. Without one, expect the run to fail and read the class
-with `inchworm failures`; that is a known gap, not a sign your setup is wrong.
+comment on the issue and the label `inchworm:done`. No real run has published a
+pull request yet (see "Status" and "How steps hand work to each other"), so
+expect the run to fail at publishing and read the class with `inchworm
+failures`; that is a known gap, not a sign your setup is wrong.
 Close the pull request and delete its branch if you do not want them.
 
 ## Safety
@@ -561,7 +560,9 @@ blocking = "all"
 
 Each step is its own nanna task, and nanna creates a fresh worktree from `base` for every task. A later step therefore does not see an earlier step's files. It receives the earlier step's summary, file list and patch as text in its description. The patch is handed over whole or not at all: if a step other than the last produces a patch larger than 100,000 bytes, the flow stops with `patch_apply_failed` and says so; nothing is truncated.
 
-Inchworm itself never applies, commits or pushes anything, and **publishing a pull request is not supported yet, so with nanna as it is a successful `run` (state `pr_open`) is not reachable: nothing can create the pull request it looks for.** `run` looks for a draft pull request on `inchworm/<issue>-a<attempt>` after the last step, but nothing in this repository makes one exist, and with nanna as it is today no step can: nanna creates each task's worktree with `git worktree add <path> <branch>` (no `-b`), so the base branch (default `main`) is either already checked out or gives a detached HEAD; its `git_commit` and `git_push_branch` tools refuse a detached HEAD and `main`/`master`; the `pr-shepherd` card has no branch-creating tool; and a step that does not commit hands the next step only patch text. A flow whose steps finish without such a pull request ends the attempt as `agent_failed` ("no pull request exists") and is not retried, because replaying the steps cannot create one. This is a flaw in the flow model, not something to work around by weakening nanna's protections; it needs nanna to create the per-attempt branch and carry one step's changes to the next, and is an input for the reconciliation work. Everything about the hand-off in this section is therefore design intent, not tested behaviour; what is verified is the wire protocol with the real binary (`tests/real_nanna.rs`) and the flow logic against a fake nanna.
+Before the first step, `inchworm run` and the daemon fetch the flow's base branch in the registered repository and force-create the local branch `inchworm/<issue>-a<attempt>` from it, and every step is assigned that branch. Inchworm itself never commits or pushes.
+
+Observed with a real nanna: each task gets its own worktree of that branch, a step's uncommitted patch is **not** in the next step's worktree (the next step sees it only as text in its description), and `git_commit` is refused on the base branch (nanna-coder#1276). So a flow that publishes needs one identity that both edits and publishes. With such an identity, `git_commit` succeeded; `git_push_branch` was then escalated by nanna's action audit (`scope_creep`), and `github_pr_open` returned HTTP 401 because nanna reads `GITHUB_TOKEN` and none was set. Publishing is therefore still unverified end to end. `run` looks for a draft pull request on the attempt branch after the last step; without one the attempt ends as `agent_failed` or with nanna's own failure class.
 
 ## What a run does
 
