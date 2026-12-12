@@ -378,9 +378,19 @@ pub struct NannaClient {
     shutdown_grace: Duration,
     interrupt: Option<Arc<AtomicBool>>,
     poll_cap: Option<Duration>,
+    prepare_branches: bool,
 }
 
 impl NannaClient {
+    pub fn with_branch_preparation(mut self) -> Self {
+        self.prepare_branches = true;
+        self
+    }
+
+    pub fn prepares_branches(&self) -> bool {
+        self.prepare_branches
+    }
+
     pub fn new(reader: impl BufRead + Send + 'static, writer: impl Write + Send + 'static) -> Self {
         NannaClient {
             lines: spawn_reader(reader),
@@ -395,6 +405,7 @@ impl NannaClient {
             shutdown_grace: SHUTDOWN_GRACE,
             interrupt: None,
             poll_cap: None,
+            prepare_branches: false,
         }
     }
 

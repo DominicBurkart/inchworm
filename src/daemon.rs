@@ -79,12 +79,14 @@ impl NannaFactory {
 
 impl DispatcherFactory for NannaFactory {
     fn make(&self) -> Result<Box<dyn Dispatcher>, String> {
-        let mut client = NannaClient::spawn(&self.options).map_err(|err| {
-            format!(
-                "cannot start `{} mcp-serve`: {err}",
-                self.options.bin.display()
-            )
-        })?;
+        let mut client = NannaClient::spawn(&self.options)
+            .map_err(|err| {
+                format!(
+                    "cannot start `{} mcp-serve`: {err}",
+                    self.options.bin.display()
+                )
+            })?
+            .with_branch_preparation();
         client
             .initialize()
             .map_err(|err| format!("nanna initialize failed: {err}"))?;
@@ -111,6 +113,21 @@ impl Dispatcher for Reconnecting {
         if result.is_ok() {
             self.inner = Some(dispatcher);
         }
+        result
+    }
+
+    fn prepare_branch(
+        &mut self,
+        repo: &std::path::Path,
+        base: &str,
+        branch: &str,
+    ) -> Result<(), ClientError> {
+        let mut dispatcher = match self.inner.take() {
+            Some(dispatcher) => dispatcher,
+            None => self.factory.make().map_err(ClientError::Protocol)?,
+        };
+        let result = dispatcher.prepare_branch(repo, base, branch);
+        self.inner = Some(dispatcher);
         result
     }
 }
@@ -1362,6 +1379,69 @@ required_checks = ["build"]
         assert_eq!(*factory.made.lock().unwrap(), 2);
     }
 
+    struct PreparesBranches(Arc<Mutex<Vec<String>>>);
+
+    impl Dispatcher for PreparesBranches {
+        fn dispatch(&mut self, _: &AssignRequest, _: Duration) -> Result<TaskOutcome, ClientError> {
+            Ok(TaskOutcome::TimedOut)
+        }
+
+        fn prepare_branch(
+            &mut self,
+            _: &std::path::Path,
+            base: &str,
+            branch: &str,
+        ) -> Result<(), ClientError> {
+            self.0.lock().unwrap().push(format!("{base}->{branch}"));
+            Ok(())
+        }
+    }
+
+    struct PreparesFactory(Arc<Mutex<Vec<String>>>);
+
+    impl DispatcherFactory for PreparesFactory {
+        fn make(&self) -> Result<Box<dyn Dispatcher>, String> {
+            Ok(Box::new(PreparesBranches(Arc::clone(&self.0))))
+        }
+    }
+
+    #[test]
+    fn preparing_a_branch_is_forwarded_to_the_connected_dispatcher_and_keeps_it() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut dispatcher = Reconnecting {
+            factory: Arc::new(PreparesFactory(Arc::clone(&seen))),
+            inner: None,
+        };
+        let repo = std::path::Path::new("/r");
+        dispatcher
+            .prepare_branch(repo, "main", "inchworm/1-a1")
+            .unwrap();
+        dispatcher
+            .prepare_branch(repo, "main", "inchworm/1-a2")
+            .unwrap();
+        assert!(dispatcher.inner.is_some());
+        assert_eq!(
+            *seen.lock().unwrap(),
+            ["main->inchworm/1-a1", "main->inchworm/1-a2"]
+        );
+    }
+
+    #[test]
+    fn preparing_a_branch_reports_a_factory_failure() {
+        let factory = Arc::new(ScriptedFactory {
+            failure: Some("cannot start".into()),
+            ..ScriptedFactory::default()
+        });
+        let mut dispatcher = Reconnecting {
+            factory: factory as Arc<dyn DispatcherFactory>,
+            inner: None,
+        };
+        let err = dispatcher
+            .prepare_branch(std::path::Path::new("/r"), "main", "inchworm/1-a1")
+            .unwrap_err();
+        assert!(err.to_string().contains("cannot start"));
+    }
+
     #[test]
     fn a_queued_run_waits_out_an_unreadable_flows_file_instead_of_stalling_until_restart() {
         let rig = Rig::new("not toml at all [");
@@ -1413,13 +1493,15 @@ required_checks = ["build"]
             "ok",
             "read line\nprintf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}'\nread line\nsleep 5\n",
         );
-        assert!(
-            NannaFactory::new(
-                SpawnOptions::new(ok, dir.path().join("state")).with_home(dir.path())
-            )
-            .make()
-            .is_ok()
-        );
+        let mut made = NannaFactory::new(
+            SpawnOptions::new(ok, dir.path().join("state")).with_home(dir.path()),
+        )
+        .make()
+        .unwrap();
+        let err = made
+            .prepare_branch(&dir.path().join("no-such-repo"), "main", "inchworm/1-a1")
+            .unwrap_err();
+        assert!(err.to_string().contains("fetch"), "{err}");
         let dead = crate::testing::shim_script(dir.path(), "dead", "exit 3\n");
         let err = NannaFactory::new(
             SpawnOptions::new(dead, dir.path().join("state")).with_home(dir.path()),

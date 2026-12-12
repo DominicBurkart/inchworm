@@ -4,6 +4,7 @@ compile_error!(
 );
 
 pub mod blocking;
+pub mod branch;
 pub mod classify;
 pub mod cli;
 pub mod clock;

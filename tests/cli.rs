@@ -13,8 +13,50 @@ fn write(root: &Path, relative: &str, text: &str) {
     std::fs::write(path, text).unwrap();
 }
 
+fn git_in(dir: &Path, args: &[&str]) {
+    let out = std::process::Command::new("git")
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+        ])
+        .args(args)
+        .current_dir(dir)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_PREFIX")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn rev_parse(dir: &Path, name: &str) -> String {
+    let out = std::process::Command::new("git")
+        .args(["rev-parse", "--verify", name])
+        .current_dir(dir)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_PREFIX")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "rev-parse {name}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
 fn good_repo(root: &Path) {
-    std::fs::create_dir_all(root.join(".git")).unwrap();
     write(
         root,
         "inchworm.toml",
@@ -26,6 +68,17 @@ fn good_repo(root: &Path) {
         "extra = [\"inchworm.toml\", \".inchworm/**\"]\n",
     );
     write(root, ".nanna/prompt.md", "prompt");
+    let origin = root.with_file_name(format!(
+        "{}-origin.git",
+        root.file_name().unwrap().to_string_lossy()
+    ));
+    std::fs::create_dir_all(&origin).unwrap();
+    git_in(&origin, &["init", "-q", "--bare", "-b", "main"]);
+    git_in(root, &["init", "-q", "-b", "main"]);
+    git_in(root, &["add", "."]);
+    git_in(root, &["commit", "-q", "-m", "base"]);
+    git_in(root, &["remote", "add", "origin", origin.to_str().unwrap()]);
+    git_in(root, &["push", "-q", "origin", "main"]);
 }
 
 fn config(dir: &Path, repo: &Path) -> std::path::PathBuf {
@@ -362,6 +415,20 @@ fn run_dispatches_the_flow_and_records_the_pr() {
         .assert()
         .success()
         .stdout(predicates_contains("run 2 for o/r#5"));
+}
+
+#[test]
+fn run_creates_the_attempt_branch_at_the_fetched_base() {
+    let fakes = fakes();
+    inchworm_with(&fakes)
+        .args(["run", "o/r", "5", "--config"])
+        .arg(&fakes.config)
+        .assert()
+        .success();
+    assert_eq!(
+        rev_parse(&fakes.repo, "refs/heads/inchworm/5-a1"),
+        rev_parse(&fakes.repo, "refs/remotes/origin/main")
+    );
 }
 
 #[test]
