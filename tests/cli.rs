@@ -431,6 +431,60 @@ fn run_creates_the_attempt_branch_at_the_fetched_base() {
     );
 }
 
+fn commit_during_the_step(fakes: &Fakes, file: &str) {
+    let work = fakes.dir.path().join("step-worktree");
+    let script = format!(
+        "set -e\nunset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX\n\
+         git -C '{repo}' worktree add -q '{work}' inchworm/5-a1\n\
+         mkdir -p \"$(dirname '{work}/{file}')\"\n\
+         echo change > '{work}/{file}'\n\
+         git -C '{work}' add -A\n\
+         git -C '{work}' -c commit.gpgsign=false -c user.name=t -c user.email=t@t commit -q -m step\n\
+         git -C '{repo}' worktree remove --force '{work}'\n",
+        repo = fakes.repo.display(),
+        work = work.display(),
+    );
+    fakes.set("on_assign", &script);
+    fakes.set("result", "result_success_empty");
+}
+
+#[test]
+fn run_fails_as_empty_patch_when_a_step_neither_patches_nor_commits() {
+    let fakes = fakes();
+    fakes.set("result", "result_success_empty");
+    inchworm_with(&fakes)
+        .args(["run", "o/r", "5", "--config"])
+        .arg(&fakes.config)
+        .assert()
+        .code(1)
+        .stdout(predicates_contains("failure: empty_patch"));
+}
+
+#[test]
+fn run_accepts_a_step_that_committed_its_work_and_returned_no_patch() {
+    let fakes = fakes();
+    commit_during_the_step(&fakes, "src/x.rs");
+    inchworm_with(&fakes)
+        .args(["run", "o/r", "5", "--config"])
+        .arg(&fakes.config)
+        .assert()
+        .success()
+        .stdout(predicates_contains("pr_open after 1 attempt(s)"));
+}
+
+#[test]
+fn run_rejects_a_step_that_committed_a_protected_file() {
+    let fakes = fakes();
+    commit_during_the_step(&fakes, ".inchworm/flows.toml");
+    inchworm_with(&fakes)
+        .args(["run", "o/r", "5", "--config"])
+        .arg(&fakes.config)
+        .assert()
+        .code(1)
+        .stdout(predicates_contains("failure: protected_path_violation"))
+        .stdout(predicates_contains("step output touches protected"));
+}
+
 #[test]
 fn run_rejects_a_pr_that_touches_inchworm_files() {
     let fakes = fakes();

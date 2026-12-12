@@ -1298,7 +1298,7 @@ fn every_fixture_says_inside_itself_whether_it_was_captured_or_reconstructed() {
         );
         checked += 1;
     }
-    assert_eq!(checked, 15);
+    assert_eq!(checked, 16);
 }
 
 #[test]

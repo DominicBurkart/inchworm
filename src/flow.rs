@@ -1181,6 +1181,23 @@ mod tests {
     }
 
     #[test]
+    fn a_client_reads_the_branch_only_when_it_prepares_branches() {
+        let mut client = NannaClient::new(std::io::BufReader::new(&b""[..]), std::io::sink());
+        let repo = Path::new("/nonexistent");
+        assert!(
+            client
+                .branch_state(repo, "main", "inchworm/1-a1")
+                .unwrap()
+                .is_none()
+        );
+        let mut client = client.with_branch_preparation();
+        let err = client
+            .branch_state(repo, "main", "inchworm/1-a1")
+            .unwrap_err();
+        assert!(matches!(err, ClientError::Io(_)), "{err}");
+    }
+
+    #[test]
     fn transport_errors_mean_the_orchestrator_lost_nanna() {
         let mut d = Scripted(VecDeque::from([Err(ClientError::Eof)]));
         let outcome = run_flow(&two_steps(), &input(None), &mut d);
