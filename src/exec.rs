@@ -136,12 +136,19 @@ const BUSY_PAUSE: Duration = Duration::from_millis(25);
 /// assert!(spawn_retrying(&mut Command::new("/no/such/program")).is_err());
 /// ```
 pub fn spawn_retrying(command: &mut Command) -> io::Result<Child> {
+    retry_while_busy(|| command.spawn(), || thread::sleep(BUSY_PAUSE))
+}
+
+fn retry_while_busy<T>(
+    mut attempt: impl FnMut() -> io::Result<T>,
+    mut pause: impl FnMut(),
+) -> io::Result<T> {
     let mut attempts = 0;
     loop {
-        match command.spawn() {
+        match attempt() {
             Err(err) if err.raw_os_error() == Some(ETXTBSY) && attempts < BUSY_RETRIES => {
                 attempts += 1;
-                thread::sleep(BUSY_PAUSE);
+                pause();
             }
             other => return other,
         }
@@ -531,16 +538,63 @@ mod tests {
         let err = spawn_retrying(&mut Command::new(&path)).unwrap_err();
         assert_eq!(err.raw_os_error(), Some(ETXTBSY), "{err}");
         assert!(
-            started.elapsed() >= Duration::from_millis(800),
-            "{:?}",
-            started.elapsed()
-        );
-        assert!(
-            started.elapsed() < Duration::from_millis(2500),
+            started.elapsed() >= BUSY_PAUSE * BUSY_RETRIES,
             "{:?}",
             started.elapsed()
         );
         drop(writer);
+    }
+
+    #[test]
+    fn retry_stops_after_exactly_busy_retries_and_pauses_between_attempts() {
+        let mut attempts = 0u32;
+        let mut pauses = 0u32;
+        let err = retry_while_busy(
+            || {
+                attempts += 1;
+                Err::<(), _>(io::Error::from_raw_os_error(ETXTBSY))
+            },
+            || pauses += 1,
+        )
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(ETXTBSY));
+        assert_eq!(attempts, BUSY_RETRIES + 1);
+        assert_eq!(pauses, BUSY_RETRIES);
+    }
+
+    #[test]
+    fn retry_returns_the_first_success_without_pausing() {
+        let mut attempts = 0u32;
+        let mut pauses = 0u32;
+        let value = retry_while_busy(
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    Err(io::Error::from_raw_os_error(ETXTBSY))
+                } else {
+                    Ok(attempts)
+                }
+            },
+            || pauses += 1,
+        )
+        .unwrap();
+        assert_eq!(value, 3);
+        assert_eq!(pauses, 2);
+    }
+
+    #[test]
+    fn retry_does_not_repeat_other_errors() {
+        let mut attempts = 0u32;
+        let err = retry_while_busy(
+            || {
+                attempts += 1;
+                Err::<(), _>(io::Error::from_raw_os_error(2))
+            },
+            || panic!("must not pause for a non-busy error"),
+        )
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(2));
+        assert_eq!(attempts, 1);
     }
 
     #[cfg(unix)]
